@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "crystal-memory"
+version = "0.4.0"
+description = "Zero-softmax associative memory (k-WTA & ReLU^2), balanced Voronoi routing, verified-vs-speculative within-class scatter rolling memory, any-norm PDX/John search, 1-bit revocable holographic cartridges, hybrid mmap SSD engrams, 1-step async sidecar, and persistent research notebook with CLI & MCP server."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Jouni Helminen" }]
+keywords = [
+    "associative-memory",
+    "zero-softmax",
+    "kwta",
+    "voronoi-routing",
+    "async-memory",
+    "agent-memory",
+    "semantic-search",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.optional-dependencies]
+torch = ["torch>=2.1"]
+embed = ["sentence-transformers>=2.6"]
+dev = ["pytest>=8.0"]
+all = ["torch>=2.1", "sentence-transformers>=2.6", "pytest>=8.0"]
+
+[project.scripts]
+crystal-memory = "crystal_memory.cli:main"
+crystal-memory-mcp = "crystal_memory.mcp_server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["crystal_memory*"]
+
+[tool.setuptools.package-data]
+crystal_memory = ["csrc/*.c", "csrc/*.h"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
