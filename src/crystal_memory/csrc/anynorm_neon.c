@@ -810,3 +810,490 @@ void anynorm_rerank_ids_neon(
         }
     }
 }
+
+/* --------------------------------------------------------------------------
+ * 6. Compiled C99 / ARM64-NEON Legendre-Folded Bregman Power-Voronoi +
+ *    Exact Monotonic Vertical-PDX Early-Exit Search (KL, Itakura-Saito, Mahalanobis)
+ *
+ *    Zero `log()` and zero `/` inside the inner NEON scan loop!
+ *      div_id == 0 (KL):
+ *        vert_a = x_d,  vert_b = log(x_d)
+ *        delta_d = (q_d*log(q_d) - q_d) + x_d - q_d * log(x_d) >= 0
+ *      div_id == 1 (Itakura-Saito):
+ *        vert_a = 1/x_d, vert_b = log(x_d)
+ *        delta_d = q_d * (1/x_d) + log(x_d) - (log(q_d) + 1) >= 0
+ *      div_id == 2 (Mahalanobis / Weighted Sq-Euclid):
+ *        vert_a = x_d (pre-whitened or raw), vert_b = NULL
+ *        delta_d = 0.5 * w_d * (q_d - x_d)^2 >= 0
+ *
+ *    Because every coordinate contribution delta_d >= 0 identically, progressive
+ *    vertical PDX early-exit (`acc[i] >= kth`) has STRICTLY ZERO FALSE NEGATIVES!
+ * -------------------------------------------------------------------------- */
+
+#define BREGMAN_KL            0
+#define BREGMAN_ITAKURA_SAITO 1
+#define BREGMAN_MAHALANOBIS   2
+
+static void build_bregman_coord_order(
+    const float * __restrict__ qv,
+    const float * __restrict__ q_aux,       /* log(q) for IS, else NULL */
+    const float * __restrict__ coord_mean,  /* mean(x) or mean(log x) */
+    const float * __restrict__ coord_std,
+    const float * __restrict__ weights,
+    int D,
+    int div_id,
+    int * __restrict__ order,
+    float * __restrict__ prio
+) {
+    for (int d = 0; d < D; ++d) {
+        float p = 0.0f;
+        if (div_id == BREGMAN_KL) {
+            /* Largest probability mass q_d drives KL early separation */
+            p = qv[d] + 0.15f * (coord_std ? coord_std[d] : 0.0f);
+        } else if (div_id == BREGMAN_ITAKURA_SAITO) {
+            /* Log-ratio deviation |log(q_d) - E[log(x_d)]| drives exponential IS growth */
+            float lq = q_aux ? q_aux[d] : logf(qv[d] > 1e-30f ? qv[d] : 1e-30f);
+            float mu = coord_mean ? coord_mean[d] : 0.0f;
+            float sd = coord_std ? coord_std[d] : 1.0f;
+            p = fabsf(lq - mu) + 0.5f * sd;
+        } else {
+            float w = weights ? weights[d] : 1.0f;
+            float mu = coord_mean ? coord_mean[d] : 0.0f;
+            float sd = coord_std ? coord_std[d] : 1.0f;
+            p = w * (fabsf(qv[d] - mu) + 0.5f * sd);
+        }
+        prio[d] = p;
+        order[d] = d;
+    }
+    for (int a = 1; a < D; ++a) {
+        int ko = order[a];
+        float kp = prio[a];
+        int b = a - 1;
+        while (b >= 0 && prio[b] < kp) {
+            order[b + 1] = order[b];
+            prio[b + 1] = prio[b];
+            b--;
+        }
+        order[b + 1] = ko;
+        prio[b + 1] = kp;
+    }
+}
+
+static void scan_bregman_vertical_tile_neon(
+    const float * __restrict__ vert_a,      /* (D, stride_n) float32 */
+    const float * __restrict__ vert_b,      /* (D, stride_n) float32 or NULL for Mahalanobis */
+    int64_t stride_n,
+    int64_t col_start,
+    int nb,
+    const int64_t * __restrict__ gids,
+    const float * __restrict__ qv,          /* (D,) float32 */
+    const float * __restrict__ q_const,     /* (D,) KL: q*log(q)-q; IS: -(log(q)+1); Mah: NULL */
+    const float * __restrict__ weights,     /* (D,) Mahalanobis weights or NULL */
+    const int * __restrict__ coord_ord,
+    int D,
+    int div_id,
+    int top_k,
+    int use_early_exit,
+    float * __restrict__ best_d,
+    int64_t * __restrict__ best_i,
+    int *max_pos,
+    float *kth,
+    double *tot_dim_evals
+) {
+    const int TILE = 256;
+    const int STRIPE = 4;
+    float acc[256];
+    uint16_t surv[256];
+
+    for (int t0 = 0; t0 < nb; t0 += TILE) {
+        int tn = (t0 + TILE <= nb) ? TILE : (nb - t0);
+        int64_t base_col = col_start + t0;
+
+        int i = 0;
+#if HAS_NEON
+        float32x4_t vzero = vdupq_n_f32(0.0f);
+        for (; i + 3 < tn; i += 4) vst1q_f32(acc + i, vzero);
+#endif
+        for (; i < tn; ++i) acc[i] = 0.0f;
+
+        if (!use_early_exit || *kth > 1e29f) {
+            for (int step = 0; step < D; ++step) {
+                int d = coord_ord[step];
+                const float *ra = vert_a + (size_t)d * (size_t)stride_n + (size_t)base_col;
+                const float *rb = vert_b ? (vert_b + (size_t)d * (size_t)stride_n + (size_t)base_col) : NULL;
+                float qd = qv[d];
+                int k = 0;
+                if (div_id == BREGMAN_KL) {
+                    float qc = q_const[d];
+#if HAS_NEON
+                    float32x4_t vq = vdupq_n_f32(qd);
+                    float32x4_t vqc = vdupq_n_f32(qc);
+                    float32x4_t vz = vdupq_n_f32(0.0f);
+                    for (; k + 3 < tn; k += 4) {
+                        /* delta = max(0, (qc + x_d) - q_d * log(x_d)) */
+                        float32x4_t delta = vfmsq_f32(vaddq_f32(vqc, vld1q_f32(ra + k)), vq, vld1q_f32(rb + k));
+                        vst1q_f32(acc + k, vaddq_f32(vld1q_f32(acc + k), vmaxq_f32(delta, vz)));
+                    }
+#endif
+                    for (; k < tn; ++k) {
+                        float delta = (qc + ra[k]) - qd * rb[k];
+                        if (delta > 0.0f) acc[k] += delta;
+                    }
+                } else if (div_id == BREGMAN_ITAKURA_SAITO) {
+                    float qc = q_const[d]; /* -(log(q_d) + 1) */
+#if HAS_NEON
+                    float32x4_t vq = vdupq_n_f32(qd);
+                    float32x4_t vqc = vdupq_n_f32(qc);
+                    float32x4_t vz = vdupq_n_f32(0.0f);
+                    for (; k + 3 < tn; k += 4) {
+                        /* delta = max(0, q_d * (1/x_d) + log(x_d) + qc) */
+                        float32x4_t t = vfmaq_f32(vaddq_f32(vld1q_f32(rb + k), vqc), vq, vld1q_f32(ra + k));
+                        vst1q_f32(acc + k, vaddq_f32(vld1q_f32(acc + k), vmaxq_f32(t, vz)));
+                    }
+#endif
+                    for (; k < tn; ++k) {
+                        float delta = qd * ra[k] + rb[k] + qc;
+                        if (delta > 0.0f) acc[k] += delta;
+                    }
+                } else {
+                    float hw = 0.5f * (weights ? weights[d] : 1.0f);
+#if HAS_NEON
+                    float32x4_t vq = vdupq_n_f32(qd);
+                    float32x4_t vw = vdupq_n_f32(hw);
+                    for (; k + 3 < tn; k += 4) {
+                        float32x4_t df = vsubq_f32(vq, vld1q_f32(ra + k));
+                        vst1q_f32(acc + k, vfmaq_f32(vld1q_f32(acc + k), vmulq_f32(vw, df), df));
+                    }
+#endif
+                    for (; k < tn; ++k) {
+                        float df = qd - ra[k];
+                        acc[k] += hw * df * df;
+                    }
+                }
+            }
+            *tot_dim_evals += (double)tn * (double)D;
+            float cur_kth = *kth;
+            for (int k = 0; k < tn; ++k) {
+                if (acc[k] < cur_kth) {
+                    int64_t gid = gids ? gids[t0 + k] : (base_col + k);
+                    topk_min_insert(best_d, best_i, top_k, acc[k], gid, max_pos, kth);
+                    cur_kth = *kth;
+                }
+            }
+            continue;
+        }
+
+        /* Progressive exact vertical PDX early-exit path (strictly zero false negatives!) */
+        float cur_kth = *kth;
+        int n_surv = tn;
+        int compacted = 0;
+        int step = 0;
+
+        while (step < D && n_surv > 0) {
+            int s_end = step + STRIPE;
+            if (s_end > D) s_end = D;
+            int n_dims_this = s_end - step;
+
+            if (!compacted) {
+                for (int s = step; s < s_end; ++s) {
+                    int d = coord_ord[s];
+                    const float *ra = vert_a + (size_t)d * (size_t)stride_n + (size_t)base_col;
+                    const float *rb = vert_b ? (vert_b + (size_t)d * (size_t)stride_n + (size_t)base_col) : NULL;
+                    float qd = qv[d];
+                    int k = 0;
+                    if (div_id == BREGMAN_KL) {
+                        float qc = q_const[d];
+#if HAS_NEON
+                        float32x4_t vq = vdupq_n_f32(qd);
+                        float32x4_t vqc = vdupq_n_f32(qc);
+                        float32x4_t vz = vdupq_n_f32(0.0f);
+                        for (; k + 3 < tn; k += 4) {
+                            float32x4_t delta = vfmsq_f32(vaddq_f32(vqc, vld1q_f32(ra + k)), vq, vld1q_f32(rb + k));
+                            vst1q_f32(acc + k, vaddq_f32(vld1q_f32(acc + k), vmaxq_f32(delta, vz)));
+                        }
+#endif
+                        for (; k < tn; ++k) {
+                            float delta = (qc + ra[k]) - qd * rb[k];
+                            if (delta > 0.0f) acc[k] += delta;
+                        }
+                    } else if (div_id == BREGMAN_ITAKURA_SAITO) {
+                        float qc = q_const[d];
+#if HAS_NEON
+                        float32x4_t vq = vdupq_n_f32(qd);
+                        float32x4_t vqc = vdupq_n_f32(qc);
+                        float32x4_t vz = vdupq_n_f32(0.0f);
+                        for (; k + 3 < tn; k += 4) {
+                            float32x4_t t = vfmaq_f32(vaddq_f32(vld1q_f32(rb + k), vqc), vq, vld1q_f32(ra + k));
+                            vst1q_f32(acc + k, vaddq_f32(vld1q_f32(acc + k), vmaxq_f32(t, vz)));
+                        }
+#endif
+                        for (; k < tn; ++k) {
+                            float delta = qd * ra[k] + rb[k] + qc;
+                            if (delta > 0.0f) acc[k] += delta;
+                        }
+                    } else {
+                        float hw = 0.5f * (weights ? weights[d] : 1.0f);
+#if HAS_NEON
+                        float32x4_t vq = vdupq_n_f32(qd);
+                        float32x4_t vw = vdupq_n_f32(hw);
+                        for (; k + 3 < tn; k += 4) {
+                            float32x4_t df = vsubq_f32(vq, vld1q_f32(ra + k));
+                            vst1q_f32(acc + k, vfmaq_f32(vld1q_f32(acc + k), vmulq_f32(vw, df), df));
+                        }
+#endif
+                        for (; k < tn; ++k) {
+                            float df = qd - ra[k];
+                            acc[k] += hw * df * df;
+                        }
+                    }
+                }
+                *tot_dim_evals += (double)tn * (double)n_dims_this;
+                /* Allow tiny FP32 tolerance (1e-5 relative) so rounding never causes false negatives */
+                float prune_thr = cur_kth * (1.0f + 1e-5f) + 1e-6f;
+                int ns = 0;
+                for (int k = 0; k < tn; ++k) {
+                    if (acc[k] < prune_thr) surv[ns++] = (uint16_t)k;
+                }
+                n_surv = ns;
+                if (n_surv * 4 <= tn * 3) compacted = 1;
+            } else {
+                for (int s = step; s < s_end; ++s) {
+                    int d = coord_ord[s];
+                    const float *ra = vert_a + (size_t)d * (size_t)stride_n + (size_t)base_col;
+                    const float *rb = vert_b ? (vert_b + (size_t)d * (size_t)stride_n + (size_t)base_col) : NULL;
+                    float qd = qv[d];
+                    if (div_id == BREGMAN_KL) {
+                        float qc = q_const[d];
+                        for (int j = 0; j < n_surv; ++j) {
+                            uint16_t idx = surv[j];
+                            float delta = (qc + ra[idx]) - qd * rb[idx];
+                            if (delta > 0.0f) acc[idx] += delta;
+                        }
+                    } else if (div_id == BREGMAN_ITAKURA_SAITO) {
+                        float qc = q_const[d];
+                        for (int j = 0; j < n_surv; ++j) {
+                            uint16_t idx = surv[j];
+                            float delta = qd * ra[idx] + rb[idx] + qc;
+                            if (delta > 0.0f) acc[idx] += delta;
+                        }
+                    } else {
+                        float hw = 0.5f * (weights ? weights[d] : 1.0f);
+                        for (int j = 0; j < n_surv; ++j) {
+                            uint16_t idx = surv[j];
+                            float df = qd - ra[idx];
+                            acc[idx] += hw * df * df;
+                        }
+                    }
+                }
+                *tot_dim_evals += (double)n_surv * (double)n_dims_this;
+                float prune_thr = cur_kth * (1.0f + 1e-5f) + 1e-6f;
+                int ns = 0;
+                for (int j = 0; j < n_surv; ++j) {
+                    uint16_t idx = surv[j];
+                    if (acc[idx] < prune_thr) surv[ns++] = idx;
+                }
+                n_surv = ns;
+            }
+            step = s_end;
+        }
+
+        if (n_surv > 0) {
+            if (!compacted) {
+                for (int k = 0; k < tn; ++k) {
+                    if (acc[k] < cur_kth) {
+                        int64_t gid = gids ? gids[t0 + k] : (base_col + k);
+                        topk_min_insert(best_d, best_i, top_k, acc[k], gid, max_pos, kth);
+                        cur_kth = *kth;
+                    }
+                }
+            } else {
+                for (int j = 0; j < n_surv; ++j) {
+                    uint16_t idx = surv[j];
+                    if (acc[idx] < cur_kth) {
+                        int64_t gid = gids ? gids[t0 + idx] : (base_col + idx);
+                        topk_min_insert(best_d, best_i, top_k, acc[idx], gid, max_pos, kth);
+                        cur_kth = *kth;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Complete zero-Python-loop Legendre-folded Bregman Power-Voronoi + Vertical PDX Search */
+void anynorm_bregman_voronoi_pdx_search_neon(
+    const float * __restrict__ dual_weights,   /* (K, D) float32 Legendre-folded W_dual */
+    const float * __restrict__ eff_bias,       /* (K,) float32 -F(theta_k) [+ bias_k] */
+    const int64_t * __restrict__ bucket_off,   /* (K+1,) int64 bucket offsets */
+    const int64_t * __restrict__ bucket_gids,  /* (N,) int64 global IDs */
+    const float * __restrict__ bucket_vert_a,  /* (N*D,) packed vertical per bucket: KL=x, IS=1/x, Mah=x */
+    const float * __restrict__ bucket_vert_b,  /* (N*D,) packed vertical per bucket: KL=log(x), IS=log(x), Mah=NULL */
+    const float * __restrict__ weights,        /* (D,) float32 Mahalanobis weights or NULL */
+    const float * __restrict__ coord_mean,     /* (D,) float32 */
+    const float * __restrict__ coord_std,      /* (D,) float32 */
+    const float * __restrict__ q_primal,       /* (Q, D) float32 sanitized primal query */
+    const float * __restrict__ q_embed,        /* (Q, D) float32 routing query embedding (usually == q_primal) */
+    int K,
+    int D,
+    int Q,
+    int n_probes,
+    int top_k,
+    int div_id,
+    int use_early_exit,
+    int64_t * __restrict__ out_ids,            /* (Q, top_k) int64 */
+    float * __restrict__ out_dists,            /* (Q, top_k) float32 */
+    double * __restrict__ out_dims_frac,
+    double * __restrict__ out_cand_evals
+) {
+    if (n_probes > K) n_probes = K;
+    float *c_scores = (float *)malloc((size_t)K * sizeof(float));
+    int *probe_ids = (int *)malloc((size_t)n_probes * sizeof(int));
+    int *coord_ord = (int *)malloc((size_t)D * sizeof(int));
+    float *coord_prio = (float *)malloc((size_t)D * sizeof(float));
+    float *q_const = (float *)malloc((size_t)D * sizeof(float));
+    float *q_log = (float *)malloc((size_t)D * sizeof(float));
+    if (!c_scores || !probe_ids || !coord_ord || !coord_prio || !q_const || !q_log) {
+        free(c_scores); free(probe_ids); free(coord_ord); free(coord_prio); free(q_const); free(q_log);
+        return;
+    }
+
+    double tot_dim_evals = 0.0;
+    double tot_cands = 0.0;
+
+    for (int q = 0; q < Q; ++q) {
+        const float *qp = q_primal + (size_t)q * (size_t)D;
+        const float *qe = q_embed + (size_t)q * (size_t)D;
+
+        /* 1. Zero-extra-FLOP Legendre-folded affine centroid scoring in NEON */
+        for (int c = 0; c < K; ++c) {
+            c_scores[c] = dot_f32_neon(qe, dual_weights + (size_t)c * (size_t)D, D) + eff_bias[c];
+        }
+
+        /* Select top n_probes buckets descending by affine Legendre score */
+        for (int p = 0; p < n_probes; ++p) {
+            int bi = 0;
+            float bv = -1e30f;
+            for (int c = 0; c < K; ++c) {
+                if (c_scores[c] > bv) { bv = c_scores[c]; bi = c; }
+            }
+            probe_ids[p] = bi;
+            c_scores[bi] = -1e35f;
+        }
+
+        /* Precompute per-coordinate query constants ONCE (zero log() in inner loop!) */
+        if (div_id == BREGMAN_KL) {
+            for (int d = 0; d < D; ++d) {
+                float v = qp[d] > 1e-30f ? qp[d] : 1e-30f;
+                float lv = logf(v);
+                q_log[d] = lv;
+                q_const[d] = v * lv - v;
+            }
+        } else if (div_id == BREGMAN_ITAKURA_SAITO) {
+            for (int d = 0; d < D; ++d) {
+                float v = qp[d] > 1e-30f ? qp[d] : 1e-30f;
+                float lv = logf(v);
+                q_log[d] = lv;
+                q_const[d] = -(lv + 1.0f);
+            }
+        }
+
+        build_bregman_coord_order(qp, q_log, coord_mean, coord_std, weights, D, div_id, coord_ord, coord_prio);
+
+        float *best_d = out_dists + (size_t)q * (size_t)top_k;
+        int64_t *best_i = out_ids + (size_t)q * (size_t)top_k;
+        for (int k = 0; k < top_k; ++k) { best_d[k] = 1e30f; best_i[k] = -1; }
+        int max_pos = 0;
+        float kth = 1e30f;
+
+        for (int p = 0; p < n_probes; ++p) {
+            int bid = probe_ids[p];
+            int64_t start = bucket_off[bid];
+            int64_t end = bucket_off[bid + 1];
+            int nb = (int)(end - start);
+            if (nb <= 0) continue;
+            tot_cands += (double)nb;
+            const float *va = bucket_vert_a + (size_t)start * (size_t)D;
+            const float *vb = bucket_vert_b ? (bucket_vert_b + (size_t)start * (size_t)D) : NULL;
+            const int64_t *gids = bucket_gids + start;
+            scan_bregman_vertical_tile_neon(
+                va, vb, (int64_t)nb, 0, nb, gids, qp, q_const, weights, coord_ord,
+                D, div_id, top_k, use_early_exit,
+                best_d, best_i, &max_pos, &kth, &tot_dim_evals
+            );
+        }
+        topk_min_sort(best_d, best_i, top_k);
+    }
+
+    if (out_dims_frac) {
+        *out_dims_frac = (tot_cands > 0.0) ? (tot_dim_evals / (tot_cands * (double)D)) : 1.0;
+    }
+    if (out_cand_evals) {
+        *out_cand_evals = (Q > 0) ? (tot_cands / (double)Q) : 0.0;
+    }
+    free(c_scores); free(probe_ids); free(coord_ord); free(coord_prio); free(q_const); free(q_log);
+}
+
+/* Zero-index 100.0% exact Vertical-PDX Bregman early-exit scanner over (D, N) float32 */
+void anynorm_bregman_exact_pdx_search_neon(
+    const float * __restrict__ vert_a,         /* (D, N) float32 */
+    const float * __restrict__ vert_b,         /* (D, N) float32 or NULL */
+    const float * __restrict__ weights,        /* (D,) float32 or NULL */
+    const float * __restrict__ coord_mean,     /* (D,) float32 */
+    const float * __restrict__ coord_std,      /* (D,) float32 */
+    const float * __restrict__ q_primal,       /* (Q, D) float32 */
+    int N,
+    int D,
+    int Q,
+    int top_k,
+    int div_id,
+    int use_early_exit,
+    int64_t * __restrict__ out_ids,            /* (Q, top_k) int64 */
+    float * __restrict__ out_dists,            /* (Q, top_k) float32 */
+    double * __restrict__ out_dims_frac
+) {
+    int *coord_ord = (int *)malloc((size_t)D * sizeof(int));
+    float *coord_prio = (float *)malloc((size_t)D * sizeof(float));
+    float *q_const = (float *)malloc((size_t)D * sizeof(float));
+    float *q_log = (float *)malloc((size_t)D * sizeof(float));
+    if (!coord_ord || !coord_prio || !q_const || !q_log) {
+        free(coord_ord); free(coord_prio); free(q_const); free(q_log);
+        return;
+    }
+    double tot_dim_evals = 0.0;
+
+    for (int q = 0; q < Q; ++q) {
+        const float *qp = q_primal + (size_t)q * (size_t)D;
+        if (div_id == BREGMAN_KL) {
+            for (int d = 0; d < D; ++d) {
+                float v = qp[d] > 1e-30f ? qp[d] : 1e-30f;
+                float lv = logf(v);
+                q_log[d] = lv;
+                q_const[d] = v * lv - v;
+            }
+        } else if (div_id == BREGMAN_ITAKURA_SAITO) {
+            for (int d = 0; d < D; ++d) {
+                float v = qp[d] > 1e-30f ? qp[d] : 1e-30f;
+                float lv = logf(v);
+                q_log[d] = lv;
+                q_const[d] = -(lv + 1.0f);
+            }
+        }
+        build_bregman_coord_order(qp, q_log, coord_mean, coord_std, weights, D, div_id, coord_ord, coord_prio);
+        float *best_d = out_dists + (size_t)q * (size_t)top_k;
+        int64_t *best_i = out_ids + (size_t)q * (size_t)top_k;
+        for (int k = 0; k < top_k; ++k) { best_d[k] = 1e30f; best_i[k] = -1; }
+        int max_pos = 0;
+        float kth = 1e30f;
+
+        scan_bregman_vertical_tile_neon(
+            vert_a, vert_b, (int64_t)N, 0, N, NULL, qp, q_const, weights, coord_ord,
+            D, div_id, top_k, use_early_exit,
+            best_d, best_i, &max_pos, &kth, &tot_dim_evals
+        );
+        topk_min_sort(best_d, best_i, top_k);
+    }
+    if (out_dims_frac) {
+        *out_dims_frac = (Q > 0 && N > 0) ? (tot_dim_evals / ((double)Q * (double)N * (double)D)) : 1.0;
+    }
+    free(coord_ord); free(coord_prio); free(q_const); free(q_log);
+}

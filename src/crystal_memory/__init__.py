@@ -123,6 +123,13 @@ from .revocable_cartridge import (
     SelfHealingReport,
     SourceRevocationReport,
 )
+from .reversible_transcript import (
+    ReversibleStackState,
+    ReversibleTraceStats,
+    ReversibleTranscriptCompiler,
+    StepDecision,
+    TranscriptFrame,
+)
 from .rolling_memory import (
     FeedbackScoreReport,
     RollingMemoryStats,
@@ -130,7 +137,13 @@ from .rolling_memory import (
     VerifiedSpeculativeRollingMemory,
     margin_speculative_writer,
 )
-from .voronoi import BalancedVoronoiRouter, BregmanVoronoiRouter, VoronoiFitStats
+from .voronoi import (
+    BalancedVoronoiRouter,
+    BregmanSearchResult,
+    BregmanVoronoiRouter,
+    CompiledBregmanVoronoiIndex,
+    VoronoiFitStats,
+)
 
 __version__ = "0.4.0"
 
@@ -153,7 +166,9 @@ __all__ = [
     "signed_square",
     "signed_square_parity_bits",
     "signed_square_sigma",
+    "BregmanSearchResult",
     "BregmanVoronoiRouter",
+    "CompiledBregmanVoronoiIndex",
     "BitGeometryBinarySDM",
     "CartridgeMemoryStats",
     "CartridgeRecallResult",
@@ -194,6 +209,11 @@ __all__ = [
     "ResearchNotebook",
     "RevocableHolographicCartridge",
     "RevocableMemoryStats",
+    "ReversibleStackState",
+    "ReversibleTraceStats",
+    "ReversibleTranscriptCompiler",
+    "StepDecision",
+    "TranscriptFrame",
     "RollbackResult",
     "RollingMemoryStats",
     "SUPPORTED_FLOW_MODES",

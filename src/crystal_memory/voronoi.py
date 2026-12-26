@@ -257,7 +257,311 @@ class BalancedVoronoiRouter:
         return idx[0] if squeeze else idx
 
 
-__all__ = ["BalancedVoronoiRouter", "BregmanVoronoiRouter", "VoronoiFitStats", "balanced_scaling_laws"]
+@dataclass(frozen=True)
+class BregmanSearchResult:
+    """Result returned by CompiledBregmanVoronoiIndex search."""
+
+    indices: np.ndarray        # (Q, top_k) int64
+    distances: np.ndarray      # (Q, top_k) float32
+    dims_eval_frac: float      # fraction of coordinates read (1.0 - pruning rate)
+    mean_cands_eval: float     # average candidates scanned per query
+    backend: str               # "c99_neon" or "numpy_fallback"
+
+
+_BREGMAN_DIV_ID = {
+    "kl": 0,
+    "itakura_saito": 1,
+    "mahalanobis": 2,
+    "sq_euclid": 2,
+}
+
+
+class CompiledBregmanVoronoiIndex:
+    """Compiled C99/ARM64-NEON Legendre-Folded Bregman Power-Voronoi + Vertical PDX Index.
+
+    Supports ``"kl"``, ``"itakura_saito"``, ``"mahalanobis"`` (full SPD precision matrix or
+    diagonal weights), and ``"sq_euclid"`` with ZERO ``log()`` and ZERO divisions inside the
+    inner NEON scan loop, and strictly zero-false-negative monotonic Vertical PDX early-exit.
+    """
+
+    def __init__(
+        self,
+        k_clusters: int = 64,
+        *,
+        divergence: str = "kl",
+        precision_matrix: np.ndarray | None = None,
+        weights: np.ndarray | None = None,
+        floor_eps: float = 1e-9,
+        balanced: bool = True,
+        seed: int = 42,
+    ) -> None:
+        div = str(divergence).lower().strip()
+        if div not in _BREGMAN_DIV_ID:
+            raise ValueError(f"divergence must be one of {tuple(_BREGMAN_DIV_ID)}, got {divergence!r}")
+        self.k_clusters = int(k_clusters)
+        self.divergence = div
+        self.div_id = _BREGMAN_DIV_ID[div]
+        self.floor_eps = float(floor_eps)
+        self.balanced = bool(balanced)
+        self.seed = int(seed)
+        self._prec_chol: np.ndarray | None = None
+        if precision_matrix is not None:
+            P = np.asarray(precision_matrix, dtype=np.float64)
+            P = 0.5 * (P + P.T)
+            self._prec_chol = np.linalg.cholesky(P).astype(np.float64)  # P = L L^T -> x_w = x @ L
+        self._weights: np.ndarray | None = (
+            None if weights is None else np.ascontiguousarray(weights, dtype=np.float32)
+        )
+        self.router: BregmanVoronoiRouter | None = None
+        self.dim: int = 0
+        self.n_items: int = 0
+        self.fit_stats: VoronoiFitStats | None = None
+
+        # Compiled C99/NEON buffers
+        self._dual_weights_f32: np.ndarray | None = None
+        self._eff_bias_f32: np.ndarray | None = None
+        self._bucket_off: np.ndarray | None = None
+        self._bucket_gids: np.ndarray | None = None
+        self._bucket_vert_a: np.ndarray | None = None
+        self._bucket_vert_b: np.ndarray | None = None
+        self._exact_vert_a: np.ndarray | None = None
+        self._exact_vert_b: np.ndarray | None = None
+        self._coord_mean: np.ndarray | None = None
+        self._coord_std: np.ndarray | None = None
+
+    def _transform_primal(self, arr: np.ndarray) -> np.ndarray:
+        x = np.asarray(arr, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[None, :]
+        if self.divergence == "kl":
+            x = np.maximum(x, self.floor_eps)
+            x = x / np.sum(x, axis=-1, keepdims=True)
+            return x
+        if self.divergence == "itakura_saito":
+            return np.maximum(x, self.floor_eps)
+        if self._prec_chol is not None:
+            return x @ self._prec_chol
+        if self._weights is not None:
+            return x * np.sqrt(np.maximum(self._weights.astype(np.float64), 0.0))[None, :]
+        return x
+
+    def fit(self, data: np.ndarray, *, epochs: float = 4.0) -> VoronoiFitStats:
+        """Fit balanced Legendre-folded Bregman Voronoi buckets and pack vertical PDX tables."""
+        x_primal = self._transform_primal(data)
+        N, D = x_primal.shape
+        self.n_items = int(N)
+        self.dim = int(D)
+
+        router_div = "sq_euclid" if self.divergence in ("mahalanobis", "sq_euclid") else self.divergence
+        k_eff = min(self.k_clusters, N)
+        self.router = BregmanVoronoiRouter(
+            k_clusters=k_eff,
+            dim=D,
+            divergence=router_div,
+            balanced=self.balanced,
+            floor_eps=self.floor_eps,
+            seed=self.seed,
+        )
+        self.fit_stats = self.router.fit(x_primal, epochs=epochs)
+        c_ids = self.router.assign(x_primal, use_bias=self.balanced)
+
+        assert self.router.dual_weights is not None and self.router.potential_offset is not None
+        self._dual_weights_f32 = np.ascontiguousarray(self.router.dual_weights, dtype=np.float32)
+        self._eff_bias_f32 = np.ascontiguousarray(self.router.potential_offset, dtype=np.float32)
+
+        # Build coordinate-order statistics for query-adaptive PDX
+        if self.divergence == "itakura_saito":
+            log_x = np.log(x_primal)
+            self._coord_mean = np.ascontiguousarray(log_x.mean(axis=0), dtype=np.float32)
+            self._coord_std = np.ascontiguousarray(log_x.std(axis=0), dtype=np.float32)
+        else:
+            self._coord_mean = np.ascontiguousarray(x_primal.mean(axis=0), dtype=np.float32)
+            self._coord_std = np.ascontiguousarray(x_primal.std(axis=0), dtype=np.float32)
+
+        # Build exact full-table vertical arrays (D, N) float32
+        if self.divergence == "kl":
+            va_full = np.ascontiguousarray(x_primal.T, dtype=np.float32)
+            vb_full = np.ascontiguousarray(np.log(x_primal).T, dtype=np.float32)
+        elif self.divergence == "itakura_saito":
+            va_full = np.ascontiguousarray((1.0 / x_primal).T, dtype=np.float32)
+            vb_full = np.ascontiguousarray(np.log(x_primal).T, dtype=np.float32)
+        else:
+            va_full = np.ascontiguousarray(x_primal.T, dtype=np.float32)
+            vb_full = None
+        self._exact_vert_a = va_full
+        self._exact_vert_b = vb_full
+
+        # Pack buckets in contiguous vertical (D, n_b) layout
+        order = np.argsort(c_ids, kind="stable").astype(np.int64)
+        counts = np.bincount(c_ids, minlength=k_eff).astype(np.int64)
+        off = np.zeros((k_eff + 1,), dtype=np.int64)
+        np.cumsum(counts, out=off[1:])
+        self._bucket_off = np.ascontiguousarray(off, dtype=np.int64)
+        self._bucket_gids = np.ascontiguousarray(order, dtype=np.int64)
+
+        va_packed = np.empty((N * D,), dtype=np.float32)
+        vb_packed = np.empty((N * D,), dtype=np.float32) if vb_full is not None else None
+        for b in range(k_eff):
+            s = int(off[b])
+            e = int(off[b + 1])
+            nb = e - s
+            if nb <= 0:
+                continue
+            gids_b = order[s:e]
+            va_packed[s * D : e * D] = va_full[:, gids_b].reshape(-1)
+            if vb_packed is not None and vb_full is not None:
+                vb_packed[s * D : e * D] = vb_full[:, gids_b].reshape(-1)
+        self._bucket_vert_a = np.ascontiguousarray(va_packed, dtype=np.float32)
+        self._bucket_vert_b = None if vb_packed is None else np.ascontiguousarray(vb_packed, dtype=np.float32)
+        return self.fit_stats
+
+    def _get_lib(self):
+        from .norm_ann import _load_anynorm_neon_lib
+
+        return _load_anynorm_neon_lib()
+
+    def search(
+        self,
+        queries: np.ndarray,
+        *,
+        top_k: int = 10,
+        n_probes: int = 8,
+        use_early_exit: bool = True,
+    ) -> BregmanSearchResult:
+        """Legendre-folded Bregman Voronoi + Vertical PDX search (C99/NEON accelerated)."""
+        import ctypes
+
+        if self._bucket_off is None or self._bucket_vert_a is None or self._dual_weights_f32 is None:
+            raise RuntimeError("CompiledBregmanVoronoiIndex must be fit before search()")
+        qp = np.ascontiguousarray(self._transform_primal(queries), dtype=np.float32)
+        Q, D = qp.shape
+        k_eff = min(int(top_k), self.n_items)
+        p_eff = min(max(1, int(n_probes)), int(self._dual_weights_f32.shape[0]))
+        lib = self._get_lib()
+        if lib is not None and hasattr(lib, "anynorm_bregman_voronoi_pdx_search_neon"):
+            out_ids = np.empty((Q, k_eff), dtype=np.int64)
+            out_dists = np.empty((Q, k_eff), dtype=np.float32)
+            dims_frac = ctypes.c_double(1.0)
+            cand_evals = ctypes.c_double(0.0)
+            vb_ptr = 0 if self._bucket_vert_b is None else self._bucket_vert_b.ctypes.data
+            lib.anynorm_bregman_voronoi_pdx_search_neon(
+                self._dual_weights_f32.ctypes.data,
+                self._eff_bias_f32.ctypes.data,
+                self._bucket_off.ctypes.data,
+                self._bucket_gids.ctypes.data,
+                self._bucket_vert_a.ctypes.data,
+                vb_ptr,
+                0,  # weights already folded into _transform_primal for Mahalanobis!
+                self._coord_mean.ctypes.data,
+                self._coord_std.ctypes.data,
+                qp.ctypes.data,
+                qp.ctypes.data,
+                int(self._dual_weights_f32.shape[0]),
+                D,
+                Q,
+                p_eff,
+                k_eff,
+                int(self.div_id),
+                1 if use_early_exit else 0,
+                out_ids.ctypes.data,
+                out_dists.ctypes.data,
+                ctypes.byref(dims_frac),
+                ctypes.byref(cand_evals),
+            )
+            return BregmanSearchResult(
+                indices=out_ids,
+                distances=out_dists,
+                dims_eval_frac=float(dims_frac.value),
+                mean_cands_eval=float(cand_evals.value),
+                backend="c99_neon",
+            )
+        return self._search_numpy_fallback(qp, top_k=k_eff, n_probes=p_eff)
+
+    def search_exact(
+        self,
+        queries: np.ndarray,
+        *,
+        top_k: int = 10,
+        use_early_exit: bool = True,
+    ) -> BregmanSearchResult:
+        """Zero-index 100.0% exact Vertical PDX Bregman early-exit scan (C99/NEON accelerated)."""
+        import ctypes
+
+        if self._exact_vert_a is None:
+            raise RuntimeError("CompiledBregmanVoronoiIndex must be fit before search_exact()")
+        qp = np.ascontiguousarray(self._transform_primal(queries), dtype=np.float32)
+        Q, D = qp.shape
+        k_eff = min(int(top_k), self.n_items)
+        lib = self._get_lib()
+        if lib is not None and hasattr(lib, "anynorm_bregman_exact_pdx_search_neon"):
+            out_ids = np.empty((Q, k_eff), dtype=np.int64)
+            out_dists = np.empty((Q, k_eff), dtype=np.float32)
+            dims_frac = ctypes.c_double(1.0)
+            vb_ptr = 0 if self._exact_vert_b is None else self._exact_vert_b.ctypes.data
+            lib.anynorm_bregman_exact_pdx_search_neon(
+                self._exact_vert_a.ctypes.data,
+                vb_ptr,
+                0,
+                self._coord_mean.ctypes.data,
+                self._coord_std.ctypes.data,
+                qp.ctypes.data,
+                self.n_items,
+                D,
+                Q,
+                k_eff,
+                int(self.div_id),
+                1 if use_early_exit else 0,
+                out_ids.ctypes.data,
+                out_dists.ctypes.data,
+                ctypes.byref(dims_frac),
+            )
+            return BregmanSearchResult(
+                indices=out_ids,
+                distances=out_dists,
+                dims_eval_frac=float(dims_frac.value),
+                mean_cands_eval=float(self.n_items),
+                backend="c99_neon",
+            )
+        return self._search_numpy_fallback(qp, top_k=k_eff, n_probes=int(self._dual_weights_f32.shape[0]))
+
+    def _search_numpy_fallback(self, qp: np.ndarray, *, top_k: int, n_probes: int) -> BregmanSearchResult:
+        assert self._exact_vert_a is not None
+        Q = qp.shape[0]
+        va = self._exact_vert_a.T  # (N, D)
+        vb = None if self._exact_vert_b is None else self._exact_vert_b.T
+        out_ids = np.empty((Q, top_k), dtype=np.int64)
+        out_dists = np.empty((Q, top_k), dtype=np.float32)
+        for i in range(Q):
+            q = qp[i]
+            if self.div_id == 0:
+                assert vb is not None
+                d = np.sum(np.maximum((q * np.log(np.maximum(q, 1e-30)) - q)[None, :] + va - q[None, :] * vb, 0.0), axis=-1)
+            elif self.div_id == 1:
+                assert vb is not None
+                d = np.sum(np.maximum(q[None, :] * va + vb - (np.log(np.maximum(q, 1e-30)) + 1.0)[None, :], 0.0), axis=-1)
+            else:
+                d = 0.5 * np.sum((va - q[None, :]) ** 2, axis=-1)
+            idx = np.argpartition(d, kth=top_k - 1)[:top_k]
+            ord_k = np.argsort(d[idx])
+            out_ids[i] = idx[ord_k]
+            out_dists[i] = d[idx[ord_k]]
+        return BregmanSearchResult(
+            indices=out_ids,
+            distances=out_dists,
+            dims_eval_frac=1.0,
+            mean_cands_eval=float(self.n_items),
+            backend="numpy_fallback",
+        )
+
+
+__all__ = [
+    "BalancedVoronoiRouter",
+    "BregmanSearchResult",
+    "BregmanVoronoiRouter",
+    "CompiledBregmanVoronoiIndex",
+    "VoronoiFitStats",
+    "balanced_scaling_laws",
+]
 
 
 BREGMAN_DIVERGENCES = ("kl", "rev_kl", "itakura_saito", "sq_euclid")
@@ -561,3 +865,300 @@ class BregmanVoronoiRouter:
             order = np.argsort(-part_s, axis=-1)
             idx = np.take_along_axis(part, order, axis=-1)
         return idx[0] if squeeze else idx
+
+
+@dataclass(frozen=True)
+class BregmanSearchResult:
+    """Result returned by CompiledBregmanVoronoiIndex search."""
+
+    indices: np.ndarray        # (Q, top_k) int64
+    distances: np.ndarray      # (Q, top_k) float32
+    dims_eval_frac: float      # fraction of coordinates read (1.0 - pruning rate)
+    mean_cands_eval: float     # average candidates scanned per query
+    backend: str               # "c99_neon" or "numpy_fallback"
+
+
+_BREGMAN_DIV_ID = {
+    "kl": 0,
+    "itakura_saito": 1,
+    "mahalanobis": 2,
+    "sq_euclid": 2,
+}
+
+
+class CompiledBregmanVoronoiIndex:
+    """Compiled C99/ARM64-NEON Legendre-Folded Bregman Power-Voronoi + Vertical PDX Index.
+
+    Supports ``"kl"``, ``"itakura_saito"``, ``"mahalanobis"`` (full SPD precision matrix or
+    diagonal weights), and ``"sq_euclid"`` with ZERO ``log()`` and ZERO divisions inside the
+    inner NEON scan loop, and strictly zero-false-negative monotonic Vertical PDX early-exit.
+    """
+
+    def __init__(
+        self,
+        k_clusters: int = 64,
+        *,
+        divergence: str = "kl",
+        precision_matrix: np.ndarray | None = None,
+        weights: np.ndarray | None = None,
+        floor_eps: float = 1e-9,
+        balanced: bool = True,
+        seed: int = 42,
+    ) -> None:
+        div = str(divergence).lower().strip()
+        if div not in _BREGMAN_DIV_ID:
+            raise ValueError(f"divergence must be one of {tuple(_BREGMAN_DIV_ID)}, got {divergence!r}")
+        self.k_clusters = int(k_clusters)
+        self.divergence = div
+        self.div_id = _BREGMAN_DIV_ID[div]
+        self.floor_eps = float(floor_eps)
+        self.balanced = bool(balanced)
+        self.seed = int(seed)
+        self._prec_chol: np.ndarray | None = None
+        if precision_matrix is not None:
+            P = np.asarray(precision_matrix, dtype=np.float64)
+            P = 0.5 * (P + P.T)
+            self._prec_chol = np.linalg.cholesky(P).astype(np.float64)  # P = L L^T -> x_w = x @ L
+        self._weights: np.ndarray | None = (
+            None if weights is None else np.ascontiguousarray(weights, dtype=np.float32)
+        )
+        self.router: BregmanVoronoiRouter | None = None
+        self.dim: int = 0
+        self.n_items: int = 0
+        self.fit_stats: VoronoiFitStats | None = None
+
+        # Compiled C99/NEON buffers
+        self._dual_weights_f32: np.ndarray | None = None
+        self._eff_bias_f32: np.ndarray | None = None
+        self._bucket_off: np.ndarray | None = None
+        self._bucket_gids: np.ndarray | None = None
+        self._bucket_vert_a: np.ndarray | None = None
+        self._bucket_vert_b: np.ndarray | None = None
+        self._exact_vert_a: np.ndarray | None = None
+        self._exact_vert_b: np.ndarray | None = None
+        self._coord_mean: np.ndarray | None = None
+        self._coord_std: np.ndarray | None = None
+
+    def _transform_primal(self, arr: np.ndarray) -> np.ndarray:
+        x = np.asarray(arr, dtype=np.float64)
+        if x.ndim == 1:
+            x = x[None, :]
+        if self.divergence == "kl":
+            x = np.maximum(x, self.floor_eps)
+            x = x / np.sum(x, axis=-1, keepdims=True)
+            return x
+        if self.divergence == "itakura_saito":
+            return np.maximum(x, self.floor_eps)
+        if self._prec_chol is not None:
+            return x @ self._prec_chol
+        if self._weights is not None:
+            return x * np.sqrt(np.maximum(self._weights.astype(np.float64), 0.0))[None, :]
+        return x
+
+    def fit(self, data: np.ndarray, *, epochs: float = 4.0) -> VoronoiFitStats:
+        """Fit balanced Legendre-folded Bregman Voronoi buckets and pack vertical PDX tables."""
+        x_primal = self._transform_primal(data)
+        N, D = x_primal.shape
+        self.n_items = int(N)
+        self.dim = int(D)
+
+        router_div = "sq_euclid" if self.divergence in ("mahalanobis", "sq_euclid") else self.divergence
+        k_eff = min(self.k_clusters, N)
+        self.router = BregmanVoronoiRouter(
+            k_clusters=k_eff,
+            dim=D,
+            divergence=router_div,
+            balanced=self.balanced,
+            floor_eps=self.floor_eps,
+            seed=self.seed,
+        )
+        self.fit_stats = self.router.fit(x_primal, epochs=epochs)
+        c_ids = self.router.assign(x_primal, use_bias=self.balanced)
+
+        assert self.router.dual_weights is not None and self.router.potential_offset is not None
+        self._dual_weights_f32 = np.ascontiguousarray(self.router.dual_weights, dtype=np.float32)
+        self._eff_bias_f32 = np.ascontiguousarray(self.router.potential_offset, dtype=np.float32)
+
+        # Build coordinate-order statistics for query-adaptive PDX
+        if self.divergence == "itakura_saito":
+            log_x = np.log(x_primal)
+            self._coord_mean = np.ascontiguousarray(log_x.mean(axis=0), dtype=np.float32)
+            self._coord_std = np.ascontiguousarray(log_x.std(axis=0), dtype=np.float32)
+        else:
+            self._coord_mean = np.ascontiguousarray(x_primal.mean(axis=0), dtype=np.float32)
+            self._coord_std = np.ascontiguousarray(x_primal.std(axis=0), dtype=np.float32)
+
+        # Build exact full-table vertical arrays (D, N) float32
+        if self.divergence == "kl":
+            va_full = np.ascontiguousarray(x_primal.T, dtype=np.float32)
+            vb_full = np.ascontiguousarray(np.log(x_primal).T, dtype=np.float32)
+        elif self.divergence == "itakura_saito":
+            va_full = np.ascontiguousarray((1.0 / x_primal).T, dtype=np.float32)
+            vb_full = np.ascontiguousarray(np.log(x_primal).T, dtype=np.float32)
+        else:
+            va_full = np.ascontiguousarray(x_primal.T, dtype=np.float32)
+            vb_full = None
+        self._exact_vert_a = va_full
+        self._exact_vert_b = vb_full
+
+        # Pack buckets in contiguous vertical (D, n_b) layout
+        order = np.argsort(c_ids, kind="stable").astype(np.int64)
+        counts = np.bincount(c_ids, minlength=k_eff).astype(np.int64)
+        off = np.zeros((k_eff + 1,), dtype=np.int64)
+        np.cumsum(counts, out=off[1:])
+        self._bucket_off = np.ascontiguousarray(off, dtype=np.int64)
+        self._bucket_gids = np.ascontiguousarray(order, dtype=np.int64)
+
+        va_packed = np.empty((N * D,), dtype=np.float32)
+        vb_packed = np.empty((N * D,), dtype=np.float32) if vb_full is not None else None
+        for b in range(k_eff):
+            s = int(off[b])
+            e = int(off[b + 1])
+            nb = e - s
+            if nb <= 0:
+                continue
+            gids_b = order[s:e]
+            va_packed[s * D : e * D] = va_full[:, gids_b].reshape(-1)
+            if vb_packed is not None and vb_full is not None:
+                vb_packed[s * D : e * D] = vb_full[:, gids_b].reshape(-1)
+        self._bucket_vert_a = np.ascontiguousarray(va_packed, dtype=np.float32)
+        self._bucket_vert_b = None if vb_packed is None else np.ascontiguousarray(vb_packed, dtype=np.float32)
+        return self.fit_stats
+
+    def _get_lib(self):
+        from .norm_ann import _load_anynorm_neon_lib
+
+        return _load_anynorm_neon_lib()
+
+    def search(
+        self,
+        queries: np.ndarray,
+        *,
+        top_k: int = 10,
+        n_probes: int = 8,
+        use_early_exit: bool = True,
+    ) -> BregmanSearchResult:
+        """Legendre-folded Bregman Voronoi + Vertical PDX search (C99/NEON accelerated)."""
+        import ctypes
+
+        if self._bucket_off is None or self._bucket_vert_a is None or self._dual_weights_f32 is None:
+            raise RuntimeError("CompiledBregmanVoronoiIndex must be fit before search()")
+        qp = np.ascontiguousarray(self._transform_primal(queries), dtype=np.float32)
+        Q, D = qp.shape
+        k_eff = min(int(top_k), self.n_items)
+        p_eff = min(max(1, int(n_probes)), int(self._dual_weights_f32.shape[0]))
+        lib = self._get_lib()
+        if lib is not None and hasattr(lib, "anynorm_bregman_voronoi_pdx_search_neon"):
+            out_ids = np.empty((Q, k_eff), dtype=np.int64)
+            out_dists = np.empty((Q, k_eff), dtype=np.float32)
+            dims_frac = ctypes.c_double(1.0)
+            cand_evals = ctypes.c_double(0.0)
+            vb_ptr = 0 if self._bucket_vert_b is None else self._bucket_vert_b.ctypes.data
+            lib.anynorm_bregman_voronoi_pdx_search_neon(
+                self._dual_weights_f32.ctypes.data,
+                self._eff_bias_f32.ctypes.data,
+                self._bucket_off.ctypes.data,
+                self._bucket_gids.ctypes.data,
+                self._bucket_vert_a.ctypes.data,
+                vb_ptr,
+                0,  # weights already folded into _transform_primal for Mahalanobis!
+                self._coord_mean.ctypes.data,
+                self._coord_std.ctypes.data,
+                qp.ctypes.data,
+                qp.ctypes.data,
+                int(self._dual_weights_f32.shape[0]),
+                D,
+                Q,
+                p_eff,
+                k_eff,
+                int(self.div_id),
+                1 if use_early_exit else 0,
+                out_ids.ctypes.data,
+                out_dists.ctypes.data,
+                ctypes.byref(dims_frac),
+                ctypes.byref(cand_evals),
+            )
+            return BregmanSearchResult(
+                indices=out_ids,
+                distances=out_dists,
+                dims_eval_frac=float(dims_frac.value),
+                mean_cands_eval=float(cand_evals.value),
+                backend="c99_neon",
+            )
+        return self._search_numpy_fallback(qp, top_k=k_eff, n_probes=p_eff)
+
+    def search_exact(
+        self,
+        queries: np.ndarray,
+        *,
+        top_k: int = 10,
+        use_early_exit: bool = True,
+    ) -> BregmanSearchResult:
+        """Zero-index 100.0% exact Vertical PDX Bregman early-exit scan (C99/NEON accelerated)."""
+        import ctypes
+
+        if self._exact_vert_a is None:
+            raise RuntimeError("CompiledBregmanVoronoiIndex must be fit before search_exact()")
+        qp = np.ascontiguousarray(self._transform_primal(queries), dtype=np.float32)
+        Q, D = qp.shape
+        k_eff = min(int(top_k), self.n_items)
+        lib = self._get_lib()
+        if lib is not None and hasattr(lib, "anynorm_bregman_exact_pdx_search_neon"):
+            out_ids = np.empty((Q, k_eff), dtype=np.int64)
+            out_dists = np.empty((Q, k_eff), dtype=np.float32)
+            dims_frac = ctypes.c_double(1.0)
+            vb_ptr = 0 if self._exact_vert_b is None else self._exact_vert_b.ctypes.data
+            lib.anynorm_bregman_exact_pdx_search_neon(
+                self._exact_vert_a.ctypes.data,
+                vb_ptr,
+                0,
+                self._coord_mean.ctypes.data,
+                self._coord_std.ctypes.data,
+                qp.ctypes.data,
+                self.n_items,
+                D,
+                Q,
+                k_eff,
+                int(self.div_id),
+                1 if use_early_exit else 0,
+                out_ids.ctypes.data,
+                out_dists.ctypes.data,
+                ctypes.byref(dims_frac),
+            )
+            return BregmanSearchResult(
+                indices=out_ids,
+                distances=out_dists,
+                dims_eval_frac=float(dims_frac.value),
+                mean_cands_eval=float(self.n_items),
+                backend="c99_neon",
+            )
+        return self._search_numpy_fallback(qp, top_k=k_eff, n_probes=int(self._dual_weights_f32.shape[0]))
+
+    def _search_numpy_fallback(self, qp: np.ndarray, *, top_k: int, n_probes: int) -> BregmanSearchResult:
+        assert self._exact_vert_a is not None
+        Q = qp.shape[0]
+        va = self._exact_vert_a.T  # (N, D)
+        vb = None if self._exact_vert_b is None else self._exact_vert_b.T
+        out_ids = np.empty((Q, top_k), dtype=np.int64)
+        out_dists = np.empty((Q, top_k), dtype=np.float32)
+        for i in range(Q):
+            q = qp[i]
+            if self.div_id == 0:
+                assert vb is not None
+                d = np.sum(np.maximum((q * np.log(np.maximum(q, 1e-30)) - q)[None, :] + va - q[None, :] * vb, 0.0), axis=-1)
+            elif self.div_id == 1:
+                assert vb is not None
+                d = np.sum(np.maximum(q[None, :] * va + vb - (np.log(np.maximum(q, 1e-30)) + 1.0)[None, :], 0.0), axis=-1)
+            else:
+                d = 0.5 * np.sum((va - q[None, :]) ** 2, axis=-1)
+            idx = np.argpartition(d, kth=top_k - 1)[:top_k]
+            ord_k = np.argsort(d[idx])
+            out_ids[i] = idx[ord_k]
+            out_dists[i] = d[idx[ord_k]]
+        return BregmanSearchResult(
+            indices=out_ids,
+            distances=out_dists,
+            dims_eval_frac=1.0,
+            mean_cands_eval=float(self.n_items),
+            backend="numpy_fallback",
+        )

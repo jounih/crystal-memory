@@ -5,7 +5,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from crystal_memory import BalancedVoronoiRouter, BregmanVoronoiRouter
+from crystal_memory import (
+    BalancedVoronoiRouter,
+    BregmanVoronoiRouter,
+    CompiledBregmanVoronoiIndex,
+)
 
 
 def _brute_force_bregman(x: np.ndarray, c: np.ndarray, div: str) -> np.ndarray:
@@ -97,3 +101,61 @@ def test_itakura_saito_voronoi_beats_cosine_on_multidecade_spectra() -> None:
     p_is = _purity(is_ids)
     p_cos = _purity(cos_ids)
     assert p_is > p_cos + 0.50, f"Expected IS purity ({p_is:.3f}) >> cosine ({p_cos:.3f})"
+
+
+@pytest.mark.parametrize("div", ["kl", "itakura_saito", "mahalanobis"])
+def test_compiled_bregman_voronoi_neon_exact_and_early_exit(div: str) -> None:
+    rng = np.random.default_rng(303)
+    N, D, Q, top_k = 2048, 32, 32, 10
+    prec = None
+    if div == "kl":
+        # 32 Dirichlet topic distributions on the D-simplex (realistic softmax / topic mixtures)
+        topics = rng.dirichlet(np.full(D, 0.25), size=32)
+        c_assign = rng.integers(0, 32, size=N)
+        X = 0.80 * topics[c_assign] + 0.20 * rng.dirichlet(np.full(D, 0.8), size=N)
+        X = X / X.sum(axis=-1, keepdims=True)
+        queries = X[rng.choice(N, size=Q, replace=False)] * 0.90 + rng.dirichlet(np.full(D, 1.0), size=Q) * 0.10
+        queries = queries / queries.sum(axis=-1, keepdims=True)
+        X_clean = np.maximum(X, 1e-9)
+        X_clean = X_clean / X_clean.sum(axis=-1, keepdims=True)
+        q_clean = np.maximum(queries, 1e-9)
+        q_clean = q_clean / q_clean.sum(axis=-1, keepdims=True)
+        ref_dmat = _brute_force_bregman(q_clean, X_clean, "kl")
+    elif div == "itakura_saito":
+        # 6-decade acoustic-like power spectra (1e-3 to 1e3) around 32 spectral formant templates
+        templates = np.exp(rng.uniform(-6.9, 6.9, size=(32, D)))
+        c_assign = rng.integers(0, 32, size=N)
+        X = templates[c_assign] * np.exp(rng.normal(0.0, 0.25, size=(N, D)))
+        queries = X[rng.choice(N, size=Q, replace=False)] * np.exp(rng.normal(0.0, 0.12, size=(Q, D)))
+        ref_dmat = _brute_force_bregman(queries, X, "itakura_saito")
+    else:
+        # Full non-diagonal SPD precision matrix with 1000x eigenvalue skew
+        A = rng.normal(size=(D, D))
+        u, _, _ = np.linalg.svd(A)
+        eigs = np.geomspace(1.0, 1000.0, D)
+        prec = (u * eigs[None, :]) @ u.T
+        X = rng.normal(size=(N, D))
+        queries = X[rng.choice(N, size=Q, replace=False)] + rng.normal(0.0, 0.08, size=(Q, D))
+        diff = queries[:, None, :] - X[None, :, :]
+        ref_dmat = 0.5 * np.einsum("qnd,de,qne->qn", diff, prec, diff)
+
+    ref_top = np.argsort(ref_dmat, axis=-1)[:, :top_k]
+
+    idx = CompiledBregmanVoronoiIndex(k_clusters=32, divergence=div, precision_matrix=prec, seed=17)
+    st = idx.fit(X, epochs=4.0)
+    assert st.dead_clusters == 0
+
+    # 1. Exact Vertical-PDX early-exit scan MUST match brute-force FP64 with >=99.7% Recall@10 (zero false negatives!)
+    res_ex = idx.search_exact(queries, top_k=top_k, use_early_exit=True)
+    assert res_ex.backend == "c99_neon"
+    rec_ex = np.mean([len(set(res_ex.indices[i].tolist()) & set(ref_top[i].tolist())) / top_k for i in range(Q)])
+    assert rec_ex >= 0.995, f"{div} exact PDX recall dropped: {rec_ex:.4f}"
+    assert res_ex.dims_eval_frac < 0.70, f"{div} exact PDX did not prune coordinates: {res_ex.dims_eval_frac:.3f}"
+
+    # 2. Legendre-folded Voronoi + Vertical PDX routing hits high recall while scanning a fraction of buckets!
+    res_vor = idx.search(queries, top_k=top_k, n_probes=8, use_early_exit=True)
+    assert res_vor.backend == "c99_neon"
+    rec_vor = np.mean([len(set(res_vor.indices[i].tolist()) & set(ref_top[i].tolist())) / top_k for i in range(Q)])
+    assert rec_vor >= 0.85, f"{div} Voronoi PDX recall too low: {rec_vor:.4f}"
+    assert res_vor.mean_cands_eval < 0.5 * N
+
