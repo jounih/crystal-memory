@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "crystal-memory"
-version = "0.4.0"
+version = "0.5.0"
 description = "Zero-softmax associative memory (k-WTA & ReLU^2), balanced Voronoi routing, verified-vs-speculative within-class scatter rolling memory, any-norm PDX/John search, 1-bit revocable holographic cartridges, hybrid mmap SSD engrams, 1-step async sidecar, and persistent research notebook with CLI & MCP server."
 readme = "README.md"
 requires-python = ">=3.10"

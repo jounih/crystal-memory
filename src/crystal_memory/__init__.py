@@ -10,6 +10,12 @@ from .anchor_hasher import (
 )
 from .async_sidecar import AsyncMemorySidecar, AsyncProfileStats
 from .bank import RecallResult, ZeroSoftmaxBank
+from .calibrated_rag import (
+    CalibratedGlobalRetriever,
+    CalibratedRAGResult,
+    RAGCalibrationMode,
+    RAGChunk,
+)
 from .cartridge import (
     AtomicEpochStore,
     CartridgeMemoryStats,
@@ -23,6 +29,12 @@ from .cartridge import (
     make_engram_id,
     make_unitary_rfft_batch,
     make_unitary_vectors_batch,
+)
+from .cumulant_voronoi import (
+    ExactPartitionVoronoiMemory,
+    VoronoiCumulantReadResult,
+    VoronoiReadMode,
+    truncated_gaussian_cumulant,
 )
 from .embedder import SentenceTransformerEmbedder, SpectralHashEmbedder, TextEmbedder, make_embedder
 from .engram import (
@@ -106,6 +118,14 @@ from .proactive_consolidation import (
     compose_relation_ops,
     unbind_unitary,
 )
+from .primal_dual_cache import (
+    ChanMoments,
+    IMSandwichCertificate,
+    PrimalDualLRUCacheController,
+    PrimalDualStepDiagnostics,
+    bennett_variance_cumulant_ub,
+    hoeffding_cosh_cumulant_ub,
+)
 from .read_rules import (
     AntipodalValenceEncoder,
     READ_RULES,
@@ -137,15 +157,29 @@ from .rolling_memory import (
     VerifiedSpeculativeRollingMemory,
     margin_speculative_writer,
 )
+from .scoped_hybrid_memory import (
+    ConservationGrammar,
+    ConservedRegisterBank,
+    ScopedHybridMemory,
+    ScopedHybridRAGResult,
+    ScopedHybridReadResult,
+    SymbolicRegisterTrace,
+    discover_conservation_grammar,
+    splitmix64_scope_code,
+)
 from .voronoi import (
     BalancedVoronoiRouter,
-    BregmanSearchResult,
     BregmanVoronoiRouter,
-    CompiledBregmanVoronoiIndex,
     VoronoiFitStats,
 )
 
-__version__ = "0.4.0"
+try:
+    from .voronoi import BregmanSearchResult, CompiledBregmanVoronoiIndex
+    _OPTIONAL_VORONOI_EXPORTS = ["BregmanSearchResult", "CompiledBregmanVoronoiIndex"]
+except ImportError:
+    _OPTIONAL_VORONOI_EXPORTS = []
+
+__version__ = "0.5.0"
 
 __all__ = [
     "AnchorHashSearchResult",
@@ -166,18 +200,22 @@ __all__ = [
     "signed_square",
     "signed_square_parity_bits",
     "signed_square_sigma",
-    "BregmanSearchResult",
     "BregmanVoronoiRouter",
-    "CompiledBregmanVoronoiIndex",
     "BitGeometryBinarySDM",
+    "CalibratedGlobalRetriever",
+    "CalibratedRAGResult",
     "CartridgeMemoryStats",
     "CartridgeRecallResult",
+    "ChanMoments",
     "CompositionalQueryResult",
     "ConnectionBridge",
+    "ConservationGrammar",
+    "ConservedRegisterBank",
     "EngramLifecycle",
     "EngramRecord",
     "EngramStore",
     "EpochCommitResult",
+    "ExactPartitionVoronoiMemory",
     "FactWriteReport",
     "FeedbackScoreReport",
     "FANO_STRUCTURE_TENSOR",
@@ -187,6 +225,7 @@ __all__ = [
     "HybridEngramProfileStats",
     "HybridEngramResult",
     "HybridEngramSidecar",
+    "IMSandwichCertificate",
     "LocalPDXIndex",
     "LocalPDXShard",
     "MDSRecallResult",
@@ -200,9 +239,13 @@ __all__ = [
     "OctonionRelationalMemory",
     "PDXBucket",
     "PDXQueryStats",
+    "PrimalDualLRUCacheController",
+    "PrimalDualStepDiagnostics",
     "ProactiveConsolidationBank",
     "ProactiveConsolidationStats",
     "ProvenanceRecallResult",
+    "RAGCalibrationMode",
+    "RAGChunk",
     "RawPDXIndex",
     "READ_RULES",
     "RecallResult",
@@ -218,29 +261,38 @@ __all__ = [
     "RollingMemoryStats",
     "SUPPORTED_FLOW_MODES",
     "SUPPORTED_NORMS",
+    "ScopedHybridMemory",
+    "ScopedHybridRAGResult",
+    "ScopedHybridReadResult",
     "SelfHealingReport",
     "SourceRevocationReport",
     "SpeculativeWriterFn",
     "SentenceTransformerEmbedder",
     "SimplexMDSMultiViewBank",
     "SpectralHashEmbedder",
+    "SymbolicRegisterTrace",
     "TextEmbedder",
     "TreeBracketDecodeResult",
     "VerifiedSpeculativeRollingMemory",
+    "VoronoiCumulantReadResult",
     "VoronoiFitStats",
+    "VoronoiReadMode",
     "ZeroSoftmaxBank",
     "__version__",
     "anchor_procrustes_transport",
+    "bennett_variance_cumulant_ub",
     "bind_unitary",
     "bind_octonion",
     "block_cosine",
     "canonical_rule",
     "compose_relation_ops",
     "conj_octonion",
+    "discover_conservation_grammar",
     "encode_mds_pair_views",
     "fwht_last_dim",
     "gini_index",
     "gram_whitened_relational_keys",
+    "hoeffding_cosh_cumulant_ub",
     "l2_normalize",
     "make_embedder",
     "make_engram_id",
@@ -263,9 +315,11 @@ __all__ = [
     "prox_weighted_l1",
     "prox_weighted_linf",
     "random_unit_octonion_vector",
+    "splitmix64_scope_code",
+    "truncated_gaussian_cumulant",
     "unbind_octonion_left",
     "unbind_octonion_right",
     "unbind_unitary",
     "zero_softmax_read",
     "zero_softmax_read_sparse",
-]
+] + _OPTIONAL_VORONOI_EXPORTS

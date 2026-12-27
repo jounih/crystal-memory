@@ -299,4 +299,4 @@ def test_batch_ingestion_and_voronoi_routing_silence():
     assert not bank.query("E0", ("linked", "linked", "linked"), max_read_hops=2).found
     assert not bank.query("bg_10", ("parent",), max_read_hops=2).found
     assert not bank.query("unknown_entity", ("parent",), max_read_hops=2).found
-    assert crystal_memory.__version__ == "0.4.0"
+    assert crystal_memory.__version__ == "0.5.0"

@@ -22,8 +22,8 @@ def _cosine(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(a, b) / (na * nb))
 
 
-def test_version_is_0_4_0():
-    assert crystal_memory.__version__ == "0.4.0"
+def test_version_is_0_5_0():
+    assert crystal_memory.__version__ == "0.5.0"
 
 
 def test_mmap_ngram_build_open_exact_recall_and_silence(tmp_path):
